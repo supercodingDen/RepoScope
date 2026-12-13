@@ -4,8 +4,20 @@ ARG CA_CERTIFICATES_DEBIAN_VERSION=20250419~deb12u1
 ARG PCRE2_DEBIAN_VERSION=10.42-1+deb12u2
 ARG APT_DEBIAN_VERSION=2.6.2
 ARG OPENSSL_DEBIAN_VERSION=3.0.22-1~deb12u2
+ARG GLIBC_VERSION=2.36-9+deb12u15
+ARG UTIL_LINUX_VERSION=2.38.1-5+deb12u4
+ARG PAM_VERSION=1.5.2-6+deb12u3
+ARG ZSTD_VERSION=1.5.4+dfsg2-5+deb12u1
 RUN apt-get -o Acquire::Retries=0 update \
-    && apt-get -o Acquire::Retries=0 install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=0 install -y --no-install-recommends \
+        libc6=${GLIBC_VERSION} libc-bin=${GLIBC_VERSION} \
+        bsdutils=1:${UTIL_LINUX_VERSION} util-linux=${UTIL_LINUX_VERSION} \
+        util-linux-extra=${UTIL_LINUX_VERSION} mount=${UTIL_LINUX_VERSION} \
+        libblkid1=${UTIL_LINUX_VERSION} libmount1=${UTIL_LINUX_VERSION} \
+        libsmartcols1=${UTIL_LINUX_VERSION} libuuid1=${UTIL_LINUX_VERSION} \
+        libpam0g=${PAM_VERSION} libpam-modules=${PAM_VERSION} \
+        libpam-modules-bin=${PAM_VERSION} libpam-runtime=${PAM_VERSION} \
+        libzstd1=${ZSTD_VERSION} zlib1g=1:1.2.13.dfsg-1+deb12u1 \
         git=${GIT_DEBIAN_VERSION} ca-certificates=${CA_CERTIFICATES_DEBIAN_VERSION} \
         libpcre2-8-0=${PCRE2_DEBIAN_VERSION} \
         apt=${APT_DEBIAN_VERSION} libapt-pkg6.0=${APT_DEBIAN_VERSION} \
