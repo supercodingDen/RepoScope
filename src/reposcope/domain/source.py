@@ -7,8 +7,11 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import Literal
+
+from reposcope.domain.sensitive import sensitive_path
 
 type SkipReason = Literal[
     "secret",
@@ -198,7 +201,8 @@ def classify_path(value: str) -> SkipReason | None:
     name = parts[-1]
     suffix = PurePosixPath(name).suffix
     if (
-        any(part.startswith(".env") for part in parts)
+        sensitive_path(value)
+        or any(part.startswith(".env") for part in parts[:-1])
         or any(part in _SECRET_DIRECTORIES for part in parts)
         or any(
             name.lstrip(".") == secret.lstrip(".")
@@ -213,6 +217,8 @@ def classify_path(value: str) -> SkipReason | None:
         or name.startswith(("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"))
     ):
         return "secret"
+    if len(value) > 512:
+        return "oversized"
     if any(part in _GENERATED_DIRECTORIES for part in parts[:-1]) or name in _GENERATED_NAMES:
         return "generated"
     if name in {".gitmodules", ".gitconfig"}:
@@ -220,6 +226,15 @@ def classify_path(value: str) -> SkipReason | None:
     if suffix in _BINARY_SUFFIXES:
         return "binary"
     return None
+
+
+@lru_cache(maxsize=4096)
+def eligible_path(value: str) -> bool:
+    """Recheck legacy snapshot paths before exposing them under current policy."""
+    try:
+        return classify_path(value) is None
+    except SourceRejected:
+        return False
 
 
 def classify_content(value: bytes) -> SkipReason | None:

@@ -30,7 +30,7 @@ fi
 "${compose[@]}" up -d postgres
 "${compose[@]}" run --rm migrate
 "${compose[@]}" exec -T postgres sh -ec \
-  'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec pg_restore -U reposcope_migrator -d reposcope --clean --if-exists --no-owner' \
+  'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec pg_restore --exit-on-error -U reposcope_migrator -d reposcope --clean --if-exists --no-owner' \
   < "$backup_dir/database.dump"
 docker volume create "${project}_source-data" >/dev/null
 docker run --rm --network none --user 0:0 \
@@ -42,5 +42,6 @@ docker run --rm -i --network none \
   --entrypoint /bin/tar "$REPOSCOPE_APP_IMAGE" \
   -C /source -xzf - < "$backup_dir/source-data.tgz"
 "${compose[@]}" run --rm migrate
+bash "$(dirname "$0")/require_drained.sh" "${compose[@]}"
 "${compose[@]}" up -d redis nats api indexer agent
 echo "Isolated restore started. Verify API, jobs, outbox and source citations before any promotion."

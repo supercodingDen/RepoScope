@@ -138,3 +138,75 @@ async def test_connection_caps_and_terminal_retention(database: DatabaseHarness)
     )
     expired = await database.client.get(f"/v1/runs/{run_id}/events")
     assert expired.status_code == 410
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [False, True])
+async def test_terminal_commit_between_poll_statements_reaches_client(
+    database: DatabaseHarness, monkeypatch: pytest.MonkeyPatch, success: bool
+) -> None:
+    import asyncio
+
+    from psycopg import AsyncCursor
+    from psycopg.abc import Params
+
+    from reposcope.application.run_stream import RunStream
+    from reposcope.domain.delivery import PermanentFailure
+
+    accepted = await ingest(database)
+    await ready(database, accepted)
+    response = await database.client.post(
+        "/v1/runs",
+        json={"repository_id": str(accepted.repository_id), "question": "Locate code"},
+        headers={"Idempotency-Key": "race"},
+    )
+    run_id = UUID(response.json()["run_id"])
+    cursor = await database.owner.execute(
+        "SELECT payload::text FROM reposcope.outbox_events WHERE run_id=%s", (run_id,)
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    delivery = PostgresDeliveryRepository(database.pool)
+    event = AgentRequested.model_validate_json(row[0])
+    lease = await delivery.claim(event, "agent", uuid4())
+    assert lease is not None
+    stream = RunStream(PostgresRunEvents(database.pool))
+    slot, after = await stream.open(database.principal, run_id, None)
+    original = AsyncCursor.execute
+    committed = False
+
+    async def interleave(
+        self: AsyncCursor[tuple[str, ...]],
+        query: str,
+        params: Params | None = None,
+        *,
+        prepare: bool | None = None,
+        binary: bool | None = None,
+    ) -> AsyncCursor[tuple[str, ...]]:
+        nonlocal committed
+        result = await original(self, query, params, prepare=prepare, binary=binary)
+        if (
+            not committed
+            and isinstance(query, str)
+            and "FROM reposcope.run_events" in query
+            and "sequence>" in query
+        ):
+            committed = True
+            if success:
+                result_value = RunResult(
+                    answer="No matching evidence.",
+                    citations=[],
+                    evidence_status="insufficient",
+                    model="mock",
+                    estimated_cost_usd="0.000000",
+                )
+                await delivery.finalize(lease, Complete(result_value))
+            else:
+                await delivery.finalize(lease, PermanentFailure("PROVIDER_TIMEOUT"))
+        return result
+
+    monkeypatch.setattr(AsyncCursor, "execute", interleave)
+    async with asyncio.timeout(5):
+        frames = [frame async for frame in stream.stream(slot, database.principal, run_id, after)]
+    terminal = "event: run.completed" if success else "event: run.failed"
+    assert committed and len(frames) == 1 and terminal in frames[0]

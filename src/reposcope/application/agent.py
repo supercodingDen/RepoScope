@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_UP, Decimal
 from typing import Literal, Protocol, cast
 from uuid import UUID
 
@@ -16,6 +16,7 @@ from contracts.models import (
     Citation,
     Contract,
     GetFileTool,
+    PinnedScope,
     RunResult,
     SearchCodeTool,
 )
@@ -52,7 +53,7 @@ class AgentProvider(Protocol):
 
 def estimate_tokens(history: list[dict[str, object]]) -> int:
     """Conservative payload estimate including a tool-schema and formatting margin."""
-    encoded = tiktoken.get_encoding("cl100k_base").encode(
+    encoded = tiktoken.get_encoding("cl100k_base").encode_ordinary(
         json.dumps(history, ensure_ascii=True, separators=(",", ":"))
     )
     return len(encoded) * 2 + 2000
@@ -61,7 +62,7 @@ def estimate_tokens(history: list[dict[str, object]]) -> int:
 def initial_query(question: str) -> str:
     """Fit a valid admitted question into the narrower retrieval query cap."""
     encoding = tiktoken.get_encoding("cl100k_base")
-    return encoding.decode(encoding.encode(question[:2000])[:800]).strip() or question[:1]
+    return encoding.decode(encoding.encode_ordinary(question[:2000])[:800]).strip() or question[:1]
 
 
 class AgentHandler:
@@ -99,6 +100,7 @@ class AgentHandler:
                 preparation,
                 self.retrieval,
                 self.store,
+                lease=lease,
             )
             await self.repository.record_started(
                 lease, "mock" if self.provider is None else "gpt-5.6-luna"
@@ -204,13 +206,14 @@ class AgentHandler:
                     for i in turn.citation_ids
                 ]
                 reserved = await self.repository.reserved_cost(lease)
+                estimate = reserved.quantize(Decimal("0.000001"), rounding=ROUND_UP)
                 return Complete(
                     RunResult(
                         answer=turn.answer,
                         citations=citations,
                         evidence_status="supported" if citations else "insufficient",
                         model="gpt-5.6-luna",
-                        estimated_cost_usd=f"{reserved:.6f}",
+                        estimated_cost_usd=f"{estimate:.6f}",
                     )
                 )
             if not turn.calls or len(turn.calls) > 6:
@@ -237,21 +240,11 @@ class AgentHandler:
         return PermanentFailure("ATTEMPTS_EXHAUSTED")
 
     async def _call_tool(self, call: ToolCall, tools: AgentTools) -> Contract:
-        try:
-            args = json.loads(call.arguments)
-        except ValueError:
-            raise WorkError("VALIDATION_ERROR") from None
-        if not isinstance(args, dict):
-            raise WorkError("VALIDATION_ERROR")
         if call.name == "search_code":
-            return await tools.search_code(SearchCodeTool.model_validate(args))
+            return await tools.search_code(SearchCodeTool.model_validate_json(call.arguments))
         if call.name == "get_file":
-            return await tools.get_file(GetFileTool.model_validate(args))
+            return await tools.get_file(GetFileTool.model_validate_json(call.arguments))
         if call.name == "get_repository_summary":
-            try:
-                return tools.get_repository_summary(
-                    UUID(args["repository_id"]), UUID(args["generation_id"])
-                )
-            except (KeyError, TypeError, ValueError):
-                raise WorkError("VALIDATION_ERROR") from None
+            scope = PinnedScope.model_validate_json(call.arguments)
+            return tools.get_repository_summary(scope.repository_id, scope.generation_id)
         raise WorkError("VALIDATION_ERROR")

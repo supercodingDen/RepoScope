@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from json import loads
+from json import dumps, loads
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -13,14 +13,16 @@ import pytest
 
 from contracts.models import AgentRequested
 from reposcope.adapters.embedding import MockEmbeddingProvider
+from reposcope.adapters.embedding_budget import PostgresEmbeddingBudget
 from reposcope.adapters.postgres_agent import PostgresAgentRepository
 from reposcope.adapters.postgres_index import PostgresIndexRepository
 from reposcope.adapters.postgres_retrieval import PostgresRetrievalRepository
-from reposcope.application.agent import AgentHandler, ModelTurn
+from reposcope.application.agent import AgentHandler, ModelTurn, ToolCall
 from reposcope.application.index import IndexHandler
 from reposcope.application.retrieval import RetrievalService
 from reposcope.domain.delivery import Complete, Lease, PermanentFailure, Staged
 from reposcope.domain.errors import WorkError
+from reposcope.domain.indexing import EmbeddingBatch, EmbeddingResponse
 from tests.integration.test_index import staged_files
 from tests.integration.test_work_persistence import DatabaseHarness, database
 
@@ -245,22 +247,61 @@ async def test_luna_path_reserves_before_fake_provider_and_settles_usage(
     lease = await delivery.claim(event, "agent", uuid4())
     assert isinstance(lease, Lease)
 
+    budget = PostgresEmbeddingBudget(
+        database.pool, Decimal(1), Decimal("0.10"), datetime.now(UTC).date()
+    )
+
+    class MeteredQueries(MockEmbeddingProvider):
+        async def embed(
+            self, batch: EmbeddingBatch, *, lease: Lease | None = None
+        ) -> EmbeddingResponse:
+            assert lease is not None and lease.event == event
+            tokens = sum(batch.token_counts)
+            reservation = await budget.reserve(tokens, lease=lease)
+            await budget.settle(reservation, tokens)
+            return await super().embed(batch)
+
     class FakeLuna:
         model = "gpt-5.6-luna"
 
         async def respond(self, history: list[dict[str, object]]) -> ModelTurn:
             cursor = await database.owner.execute(
-                "SELECT state FROM reposcope.model_attempts WHERE run_id=%s",
+                "SELECT state FROM reposcope.model_attempts WHERE run_id=%s "
+                "ORDER BY attempt_no DESC LIMIT 1",
                 (event.payload.run_id,),
             )
             assert await cursor.fetchone() == ("reserved",)
+            if len(history) == 3:
+                scope = {
+                    "repository_id": str(event.payload.repository_id),
+                    "generation_id": str(event.payload.generation_id),
+                }
+                return ModelTurn(
+                    (
+                        ToolCall(
+                            "search",
+                            "search_code",
+                            dumps(dict(scope, query="answer <|endoftext|>")),
+                        ),
+                        ToolCall(
+                            "file", "get_file", dumps(dict(scope, path="answer.py", end_line=2))
+                        ),
+                        ToolCall("summary", "get_repository_summary", dumps(scope)),
+                    ),
+                    None,
+                    (),
+                    700,
+                    100,
+                )
+            assert [item["call_id"] for item in history[3:]] == ["search", "file", "summary"]
+            assert "return 42" in str(history[4]["output"])
             evidence = loads(str(history[2]["content"]))
             chunk_id = UUID(evidence["results"][0]["chunk_id"])
             return ModelTurn((), "answer is in answer.py", (chunk_id,), 700, 100)
 
     outcome = await AgentHandler(
         PostgresAgentRepository(delivery),
-        RetrievalService(PostgresRetrievalRepository(database.pool), MockEmbeddingProvider()),
+        RetrievalService(PostgresRetrievalRepository(database.pool), MeteredQueries()),
         store,
         FakeLuna(),
         Decimal("0.20"),
@@ -271,7 +312,17 @@ async def test_luna_path_reserves_before_fake_provider_and_settles_usage(
     assert outcome.result is not None
     assert outcome.result.model == "gpt-5.6-luna"
     assert outcome.result.citations[0].path == "answer.py"
-    assert Decimal(outcome.result.estimated_cost_usd) > 0
+    cursor = await database.owner.execute(
+        "SELECT sum(reserved_usd)::text FROM reposcope.model_attempts WHERE run_id=%s",
+        (event.payload.run_id,),
+    )
+    attempts = await cursor.fetchone()
+    assert attempts and Decimal(outcome.result.estimated_cost_usd) > Decimal(attempts[0])
+    cursor = await database.owner.execute(
+        "SELECT count(*)::text FROM reposcope.embedding_reservations WHERE run_id=%s",
+        (event.payload.run_id,),
+    )
+    assert await cursor.fetchone() == ("2",)
     cursor = await database.owner.execute(
         "SELECT state,actual_input_tokens,actual_output_tokens FROM reposcope.model_attempts "
         "WHERE run_id=%s",

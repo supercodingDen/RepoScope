@@ -165,9 +165,14 @@ async def test_partial_checkpoint_is_invisible_and_replayed_once(
     preparation = await repository.prepare(first, handler.pipeline_version)
     source_file = preparation.snapshot.manifest.files[0]
     chunked = chunk_file(source_file.path, store.read_blob(preparation.snapshot, source_file))
-    response = await handler._embed_file(chunked)
+    await handler._embed_file(chunked, first)
     await repository.stage_file(
-        first, chunked, source_file.sha256, source_file.size, response, handler.pipeline_version
+        first,
+        chunked,
+        source_file.sha256,
+        source_file.size,
+        handler.provider.space.version,
+        handler.pipeline_version,
     )
     cursor = await database.owner.execute(
         "SELECT g.status,r.active_generation_id::text FROM reposcope.index_generations g "
@@ -184,7 +189,7 @@ async def test_partial_checkpoint_is_invisible_and_replayed_once(
             chunked,
             source_file.sha256,
             source_file.size,
-            response,
+            handler.provider.space.version,
             handler.pipeline_version,
         )
     assert isinstance(await handler.handle(retry), Staged)
@@ -248,7 +253,9 @@ async def test_same_source_rerun_uses_cached_vectors_without_collapsing_location
     class CountingMock(MockEmbeddingProvider):
         calls = 0
 
-        async def embed(self, batch: EmbeddingBatch) -> EmbeddingResponse:
+        async def embed(
+            self, batch: EmbeddingBatch, *, lease: Lease | None = None
+        ) -> EmbeddingResponse:
             self.calls += 1
             return await super().embed(batch)
 

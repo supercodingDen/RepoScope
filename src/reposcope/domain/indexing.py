@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -41,6 +41,10 @@ def embedding_input(chunk: IndexChunk) -> str:
     return (
         f"path:{chunk.path}\nlanguage:{chunk.language}\nsymbol:{chunk.symbol or '-'}\n{chunk.text}"
     )
+
+
+def embedding_key(chunk: IndexChunk) -> str:
+    return hashlib.sha256(embedding_input(chunk).encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,7 +108,7 @@ def validate_embedding_response(
 
 PARSER_VERSION = "tree-sitter-2026-09-v2"
 TOKENIZER_VERSION = "cl100k_base-v1"
-CHUNK_POLICY_VERSION = "ast-600-800-0-v1"
+CHUNK_POLICY_VERSION = "ast-600-800-0-v2"
 TARGET_TOKENS = 600
 MAX_TOKENS = 800
 MAX_DEPENDENCIES = 64
@@ -223,13 +227,12 @@ def _chunk_segment(
         check_time()
     encoder = _encoding()
     prefix = f"path:{path}\nlanguage:{language}\nsymbol:{symbol or '-'}\n"
-    overhead = len(encoder.encode(prefix, disallowed_special=()))
+    overhead = len(encoder.encode_ordinary(prefix))
     if overhead >= TARGET_TOKENS:
         raise ValueError("Chunk path or metadata exceeds the token budget")
     source = content[start:end].decode("utf-8")
     token_bytes = [
-        encoder.decode_single_token_bytes(token)
-        for token in encoder.encode(source, disallowed_special=())
+        encoder.decode_single_token_bytes(token) for token in encoder.encode_ordinary(source)
     ]
     byte_positions = [0]
     for token in token_bytes:
@@ -250,7 +253,11 @@ def _chunk_segment(
             except UnicodeDecodeError:
                 stop -= 1
                 continue
-            count = len(encoder.encode(prefix + text, disallowed_special=()))
+            if len(text) > 12000:
+                boundary = byte_positions[position] + len(text[:12000].encode("utf-8"))
+                stop = bisect_right(byte_positions, boundary) - 1
+                continue
+            count = len(encoder.encode_ordinary(prefix + text))
             if count <= MAX_TOKENS:
                 break
             stop -= 1

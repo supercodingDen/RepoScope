@@ -102,3 +102,12 @@ def test_live_overlay_mounts_provider_key_only_on_application_roles() -> None:
             "app_database_password",
             "openai_api_key",
         ]
+
+
+def test_only_secret_consumers_receive_the_dedicated_group() -> None:
+    services = yaml.safe_load((ROOT / "compose.production.yaml").read_text())["services"]
+    for service in services.values():
+        if service.get("secrets"):
+            assert service["group_add"] == ["${REPOSCOPE_SECRETS_GID:?Set the secret reader GID}"]
+        else:
+            assert "group_add" not in service

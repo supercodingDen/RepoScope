@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Protocol
 
+from reposcope.domain.delivery import Lease
 from reposcope.domain.indexing import EmbeddingBatch, EmbeddingResponse, EmbeddingSpace
 
 
@@ -18,4 +20,10 @@ class EmbeddingPriceStale(Exception):
 class EmbeddingProvider(Protocol):
     space: EmbeddingSpace
 
-    async def embed(self, batch: EmbeddingBatch) -> EmbeddingResponse: ...
+    async def embed(
+        self, batch: EmbeddingBatch, *, lease: Lease | None = None
+    ) -> EmbeddingResponse: ...
+
+
+class IndexEmbeddingProvider(EmbeddingProvider, Protocol):
+    async def preflight(self, batches: AsyncIterator[int]) -> None: ...

@@ -19,13 +19,15 @@ from contracts.models import (
 from reposcope.adapters.postgres_agent import AgentPreparation
 from reposcope.adapters.source_storage import SourceStore
 from reposcope.application.retrieval import RetrievalService
+from reposcope.domain.delivery import Lease
 from reposcope.domain.errors import WorkError
+from reposcope.domain.source import eligible_path
 
 
 def _bounded_text(value: str, characters: int = 12000, tokens: int = 4000) -> tuple[str, bool]:
     encoding = tiktoken.get_encoding("cl100k_base")
     clipped = value[:characters]
-    encoded = encoding.encode(clipped)
+    encoded = encoding.encode_ordinary(clipped)
     if len(encoded) > tokens:
         clipped = encoding.decode(encoded[:tokens])
     return clipped, clipped != value
@@ -43,6 +45,8 @@ class AgentTools:
         preparation: AgentPreparation,
         retrieval: RetrievalService,
         store: SourceStore,
+        *,
+        lease: Lease | None = None,
     ) -> None:
         self.principal_id = principal_id
         self.repository_id = repository_id
@@ -51,6 +55,7 @@ class AgentTools:
         self.preparation = preparation
         self.retrieval = retrieval
         self.store = store
+        self.lease = lease
         self.evidence_tokens = 0
         self.evidence_chunks: set[UUID] = set()
 
@@ -71,6 +76,7 @@ class AgentTools:
             self.principal_id,
             self.generation_id,
             self.commit_sha,
+            lease=self.lease,
         )
         total_tokens = 0
         total_characters = 0
@@ -86,7 +92,7 @@ class AgentTools:
             if remaining_chars < 1 or remaining_tokens < 1:
                 break
             content, _ = _bounded_text(match.content, remaining_chars, remaining_tokens)
-            count = len(encoding.encode(content))
+            count = len(encoding.encode_ordinary(content))
             if not content or total_tokens + count > 4000:
                 break
             bounded.append(match.model_copy(update={"content": content}))
@@ -112,12 +118,14 @@ class AgentTools:
             if not content:
                 continue
             bounded.append(match.model_copy(update={"content": content}))
-            self.evidence_tokens += len(encoding.encode(content))
+            self.evidence_tokens += len(encoding.encode_ordinary(content))
             self.evidence_chunks.add(match.chunk_id)
         return response.model_copy(update={"results": bounded})
 
     async def get_file(self, request: GetFileTool) -> FileResult:
         self._check(request.repository_id, request.generation_id)
+        if not eligible_path(request.path):
+            raise WorkError("NOT_FOUND")
         source_file = next(
             (
                 item
@@ -145,7 +153,7 @@ class AgentTools:
             12000,
             remaining_tokens,
         )
-        used = len(tiktoken.get_encoding("cl100k_base").encode(content))
+        used = len(tiktoken.get_encoding("cl100k_base").encode_ordinary(content))
         self.evidence_tokens += used
         actual_end = min(end, request.start_line + content.count("\n"))
         return FileResult(

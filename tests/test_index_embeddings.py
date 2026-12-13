@@ -12,6 +12,7 @@ import pytest
 
 from reposcope.adapters.embedding import MockEmbeddingProvider, OpenAIEmbeddingProvider
 from reposcope.adapters.embedding_budget import PostgresEmbeddingBudget
+from reposcope.domain.delivery import Lease
 from reposcope.domain.indexing import EmbeddingBatch, validate_embedding_response
 
 
@@ -58,7 +59,7 @@ class _FakeBudget:
         self.settled: list[int] = []
         self.uncertain_count = 0
 
-    async def reserve(self, requested_tokens: int) -> UUID:
+    async def reserve(self, requested_tokens: int, *, lease: Lease | None = None) -> UUID:
         self.reserved.append(requested_tokens)
         return uuid4()
 

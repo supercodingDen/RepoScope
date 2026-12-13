@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime
 from functools import partial
 
@@ -17,19 +16,20 @@ from reposcope.domain.indexing import (
     TOKENIZER_VERSION,
     ChunkedFile,
     EmbeddingBatch,
-    EmbeddingResponse,
     IndexChunk,
     chunk_file,
     embedding_input,
+    embedding_key,
     validate_embedding_response,
 )
-from reposcope.domain.source import SourceRejected
+from reposcope.domain.source import SourceRejected, eligible_path
+from reposcope.domain.source_snapshot import SourceFile
 from reposcope.ports.embedding import (
     EmbeddingBudgetExceeded,
     EmbeddingPriceStale,
-    EmbeddingProvider,
+    IndexEmbeddingProvider,
 )
-from reposcope.ports.index import IndexRepository, SourceSnapshotReader
+from reposcope.ports.index import IndexPreparation, IndexRepository, SourceSnapshotReader
 
 
 class _IndexMonitor:
@@ -81,7 +81,10 @@ class IndexHandler:
     configured = True
 
     def __init__(
-        self, repository: IndexRepository, store: SourceSnapshotReader, provider: EmbeddingProvider
+        self,
+        repository: IndexRepository,
+        store: SourceSnapshotReader,
+        provider: IndexEmbeddingProvider,
     ) -> None:
         self.repository = repository
         self.store = store
@@ -102,27 +105,25 @@ class IndexHandler:
             monitor = _IndexMonitor(stop, lease.deadline)
             try:
                 preparation = await self.repository.prepare(lease, self.pipeline_version)
-                await _run_thread(lambda: self.store.validate(preparation.snapshot, monitor), stop)
-                for file in preparation.snapshot.manifest.files:
-                    if file.path in preparation.completed_paths:
-                        continue
-                    content = await _run_thread(
-                        partial(self.store.read_blob, preparation.snapshot, file, monitor), stop
-                    )
-                    chunked = await _run_thread(
-                        partial(chunk_file, file.path, content, monitor.check_time), stop
-                    )
-                    response = await self._embed_file(chunked, lease)
+                await _run_thread(partial(self._validate, preparation, monitor), stop)
+                await self.provider.preflight(self._estimate(preparation, monitor))
+                async for file, chunked in self._pending(preparation, monitor):
+                    await self._embed_file(chunked, lease)
                     await self.repository.stage_file(
-                        lease, chunked, file.sha256, file.size, response, self.pipeline_version
+                        lease,
+                        chunked,
+                        file.sha256,
+                        file.size,
+                        self.provider.space.version,
+                        self.pipeline_version,
                     )
                 await self.repository.publish(
                     lease, len(preparation.snapshot.manifest.files), self.provider.space.version
                 )
                 return Staged()
             except SourceRejected as error:
-                if error.code == "INDEX_DEADLINE":
-                    return PermanentFailure("INDEX_DEADLINE")
+                if error.code in {"INDEX_DEADLINE", "SOURCE_POLICY_CHANGED"}:
+                    return PermanentFailure(error.code)
                 if error.code == "INDEX_CANCELLED":
                     raise asyncio.CancelledError() from error
                 return PermanentFailure("SOURCE_SNAPSHOT_CORRUPT")
@@ -133,45 +134,55 @@ class IndexHandler:
             except (UnicodeDecodeError, ValueError):
                 return PermanentFailure("INDEX_CONTENT_INVALID")
 
-    async def _embed_file(
-        self, file: ChunkedFile, lease: Lease | None = None
-    ) -> EmbeddingResponse | None:
-        if not file.chunks:
-            return None
-        keys = tuple(
-            hashlib.sha256(embedding_input(chunk).encode("utf-8")).hexdigest()
-            for chunk in file.chunks
-        )
-        cached = (
-            await self.repository.cached_embeddings(self.provider.space.version, keys)
-            if lease is not None
-            else {}
-        )
-        vectors: list[tuple[float, ...]] = []
-        offset = 0
-        for group in _bounded_groups(file.chunks):
-            group_keys = keys[offset : offset + len(group)]
-            offset += len(group)
-            missing = [
-                chunk for chunk, key in zip(group, group_keys, strict=True) if key not in cached
-            ]
-            new_vectors: tuple[tuple[float, ...], ...] = ()
-            if missing:
-                inputs = tuple(embedding_input(chunk) for chunk in missing)
-                batch = EmbeddingBatch(inputs, tuple(chunk.token_count for chunk in missing))
-                response = await self.provider.embed(batch)
-                if response.space != self.provider.space:
-                    raise ValueError("Embedding model identity changed")
-                new_vectors = response.vectors
-            delivered = iter(new_vectors)
-            group_vectors = tuple(
-                cached[key] if key in cached else next(delivered) for key in group_keys
+    def _validate(self, preparation: IndexPreparation, monitor: _IndexMonitor) -> None:
+        # Exclude legacy snapshots before validation reads their blobs.
+        for file in preparation.snapshot.manifest.files:
+            monitor.check_time()
+            if not eligible_path(file.path):
+                raise SourceRejected("SOURCE_POLICY_CHANGED")
+        self.store.validate(preparation.snapshot, monitor)
+
+    async def _pending(
+        self, preparation: IndexPreparation, monitor: _IndexMonitor
+    ) -> AsyncIterator[tuple[SourceFile, ChunkedFile]]:
+        for file in preparation.snapshot.manifest.files:
+            if file.path in preparation.completed_paths:
+                continue
+            content = await _run_thread(
+                partial(self.store.read_blob, preparation.snapshot, file, monitor), monitor.stop
             )
-            full_batch = EmbeddingBatch(
+            yield (
+                file,
+                await _run_thread(
+                    partial(chunk_file, file.path, content, monitor.check_time), monitor.stop
+                ),
+            )
+
+    async def _missing(self, file: ChunkedFile) -> Iterator[tuple[IndexChunk, ...]]:
+        # The path is part of embedding_input, so identical inputs cannot span files.
+        unique = await asyncio.to_thread(_unique_inputs, file.chunks)
+        cached = await self.repository.cached_embeddings(self.provider.space.version, tuple(unique))
+        return _bounded_groups(tuple(chunk for key, chunk in unique.items() if key not in cached))
+
+    async def _estimate(
+        self, preparation: IndexPreparation, monitor: _IndexMonitor
+    ) -> AsyncIterator[int]:
+        async for _, chunked in self._pending(preparation, monitor):
+            for group in await self._missing(chunked):
+                yield sum(chunk.token_count for chunk in group)
+
+    async def _embed_file(self, file: ChunkedFile, lease: Lease) -> None:
+        for group in await self._missing(file):
+            batch = EmbeddingBatch(
                 tuple(embedding_input(chunk) for chunk in group),
                 tuple(chunk.token_count for chunk in group),
             )
-            vectors.extend(
-                validate_embedding_response(full_batch, self.provider.space, group_vectors).vectors
-            )
-        return EmbeddingResponse(self.provider.space, tuple(vectors))
+            response = await self.provider.embed(batch, lease=lease)
+            if response.space != self.provider.space:
+                raise ValueError("Embedding model identity changed")
+            verified = validate_embedding_response(batch, self.provider.space, response.vectors)
+            await self.repository.cache_batch(lease, tuple(map(embedding_key, group)), verified)
+
+
+def _unique_inputs(chunks: tuple[IndexChunk, ...]) -> dict[str, IndexChunk]:
+    return {embedding_key(chunk): chunk for chunk in chunks}

@@ -38,7 +38,7 @@ from reposcope.application.retrieval import RetrievalService
 from reposcope.application.source import SourceAcquisitionHandler
 from reposcope.application.work import WorkService
 from reposcope.domain.delivery import Handler, UnconfiguredHandler
-from reposcope.ports.embedding import EmbeddingProvider
+from reposcope.ports.embedding import IndexEmbeddingProvider
 from reposcope.runtime import ManagedDependencyProbe, RuntimeResources
 from reposcope.settings import RuntimeSettings
 from reposcope.transport.http.app import create_health_application, create_public_application
@@ -176,7 +176,7 @@ async def run_role(settings: RuntimeSettings) -> None:
 
 def embedding_provider(
     settings: RuntimeSettings, pool: AsyncConnectionPool[AsyncConnection[tuple[str]]]
-) -> EmbeddingProvider:
+) -> IndexEmbeddingProvider:
     """Select the same versioned embedding space for indexing and search."""
     if settings.provider_mode == "openai":
         assert settings.embedding_daily_budget_usd is not None

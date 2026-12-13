@@ -15,17 +15,19 @@ fi
 : "${REPOSCOPE_DOMAIN:?Set REPOSCOPE_DOMAIN}"
 : "${CADDY_IMAGE:?Set CADDY_IMAGE}"
 : "${REPOSCOPE_APP_IMAGE:?Set REPOSCOPE_APP_IMAGE}"
-compose=(docker compose -f compose.production.yaml)
+compose=(docker compose -p reposcope-production -f compose.production.yaml)
 if [[ "${PROVIDER_MODE:-mock}" == openai ]]; then
   compose+=(-f compose.production.live.yaml)
 fi
 backup_dir="$destination/$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -m 0700 -- "$backup_dir"
 resume() {
   "${compose[@]}" up -d api indexer agent proxy >/dev/null
 }
 trap resume EXIT
 "${compose[@]}" stop proxy api indexer agent >/dev/null
+bash "$(dirname "$0")/require_drained.sh" "${compose[@]}"
+umask 077
+mkdir -m 0700 -- "$backup_dir"
 "${compose[@]}" exec -T postgres sh -ec \
   'export PGPASSWORD="$(cat /run/secrets/postgres_password)"; exec pg_dump -U reposcope_migrator -d reposcope -Fc' \
   > "$backup_dir/database.dump"
@@ -34,5 +36,4 @@ docker run --rm --network none \
   --entrypoint /bin/tar "$REPOSCOPE_APP_IMAGE" \
   -C /source -czf - . > "$backup_dir/source-data.tgz"
 (cd -- "$backup_dir" && sha256sum database.dump source-data.tgz > SHA256SUMS)
-chmod 0600 -- "$backup_dir"/*
 echo "Local backup created at $backup_dir. Encrypt and copy it off host; verify that copy."

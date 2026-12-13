@@ -3,20 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from collections.abc import Iterable
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-SENSITIVE_NAMES = frozenset(
-    {
-        "api_token",
-        "openai_api_key",
-        "postgres_password",
-        "app_database_password",
-        "restic_password",
-        "production.env",
-        "backup.env",
-    }
-)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from reposcope.domain.sensitive import sensitive_path  # noqa: E402
+
 SECRET_TEMPLATE_KEYS = frozenset(
     {
         "OPENAI_API_KEY",
@@ -33,21 +26,7 @@ SECRET_KEY_SUFFIXES = ("_PASSWORD", "_TOKEN", "_SECRET", "_CREDENTIAL", "_KEY", 
 
 def forbidden_paths(paths: Iterable[str]) -> tuple[str, ...]:
     """Return tracked paths whose names are reserved for operator secrets."""
-    rejected: list[str] = []
-    for raw in paths:
-        path = PurePosixPath(raw)
-        name = path.name.lower()
-        if raw == ".env.example":
-            continue
-        if (
-            name == ".env"
-            or name.startswith(".env.")
-            or name in SENSITIVE_NAMES
-            or name.endswith((".pem", ".key", ".p12", ".secret", ".token"))
-            or "secrets" in (part.lower() for part in path.parts[:-1])
-        ):
-            rejected.append(raw)
-    return tuple(rejected)
+    return tuple(raw for raw in paths if raw != ".env.example" and sensitive_path(raw))
 
 
 def populated_template_keys(template: str) -> tuple[str, ...]:

@@ -87,6 +87,7 @@ async def test_migrations_are_idempotent_atomic_and_restrict_runtime_role() -> N
             "0007_run_events",
             "0008_generation_chunk_count",
             "0009_tuned_hnsw",
+            "0010_embedding_run",
         }
     )
     assert second_run.applied_versions == ()

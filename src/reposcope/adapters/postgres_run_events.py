@@ -122,24 +122,23 @@ class PostgresRunEvents:
                 )
                 if await cursor.fetchone() is None:
                     raise WorkError("RATE_LIMITED")
+                # The terminal marker and its page must share one READ COMMITTED snapshot.
+                # Include an already-consumed terminal marker for an empty final replay.
                 cursor = await connection.execute(
                     "SELECT sequence,occurred_at,data::text FROM reposcope.run_events "
-                    "WHERE run_id=%s AND sequence>%s ORDER BY sequence LIMIT 100",
-                    (run_id, after),
+                    "WHERE run_id=%s AND (sequence>%s OR (sequence=%s AND "
+                    "kind IN ('run.completed','run.failed'))) ORDER BY sequence LIMIT 100",
+                    (run_id, after, after),
                 )
                 rows = cast(list[tuple[int, datetime, str]], await cursor.fetchall())
-                events = tuple(
+                page = tuple(
                     decode_db_run_event(run_id, sequence, occurred_at, data)
                     for sequence, occurred_at, data in rows
                 )
-                cursor = await connection.execute(
-                    "SELECT status FROM reposcope.agent_runs WHERE run_id=%s AND principal_id=%s",
-                    (run_id, principal_id),
+                terminal = bool(page and isinstance(page[-1].data, (CompletedData, FailedData)))
+                return EventBatch(
+                    tuple(event for event in page if event.sequence > after), terminal
                 )
-                status_row = await cursor.fetchone()
-                if status_row is None:
-                    raise WorkError("NOT_FOUND")
-                return EventBatch(events, status_row[0] in ("succeeded", "failed"))
 
     async def release(self, connection_id: UUID) -> None:
         async with asyncio.timeout(10), self.pool.connection() as connection:
