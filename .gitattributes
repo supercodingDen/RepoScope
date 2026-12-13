@@ -1,4 +1,7 @@
 * text=auto eol=lf
 *.sql text eol=lf
+# These published ledger entries have mixed or CRLF endings. Preserve exact bytes.
+src/reposcope/infrastructure/db/migrations/0003_delivery.sql -text !eol
+src/reposcope/infrastructure/db/migrations/0004_source.sql -text !eol
 *.sh text eol=lf
 *.ps1 text eol=lf

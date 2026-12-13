@@ -58,6 +58,14 @@ class DatabaseHarness:
     settings: RuntimeSettings
 
 
+# These two global tables have no foreign key to repositories. Keep repeat
+# runs independent, including tests for cache misses and quarantined deliveries.
+_RESET_TEST_STATE = (
+    "TRUNCATE reposcope.repositories, reposcope.embedding_cache, "
+    "reposcope.delivery_quarantine CASCADE"
+)
+
+
 @pytest_asyncio.fixture
 async def database() -> AsyncIterator[DatabaseHarness]:
     config, runtime_url = _integration_configuration()
@@ -67,7 +75,7 @@ async def database() -> AsyncIterator[DatabaseHarness]:
         runtime_url, min_size=1, max_size=10, open=False
     )
     await pool.open(wait=True)
-    await owner.execute("TRUNCATE reposcope.repositories CASCADE")
+    await owner.execute(_RESET_TEST_STATE)
     principal = uuid4()
     settings = RuntimeSettings.from_values(
         {
@@ -93,7 +101,7 @@ async def database() -> AsyncIterator[DatabaseHarness]:
             yield DatabaseHarness(client, owner, pool, principal, settings)
     finally:
         await pool.close()
-        await owner.execute("TRUNCATE reposcope.repositories CASCADE")
+        await owner.execute(_RESET_TEST_STATE)
         await owner.close()
 
 

@@ -9,6 +9,7 @@ import pytest
 from contracts.models import SearchRequest
 from reposcope.adapters.postgres_retrieval import complete_vector_candidates
 from reposcope.application.retrieval import RetrievalService
+from reposcope.domain.delivery import Lease
 from reposcope.domain.errors import WorkError
 from reposcope.domain.indexing import EmbeddingBatch, EmbeddingResponse, EmbeddingSpace
 from reposcope.domain.retrieval import Candidate, RetrievalScope, chunk_uuid, fuse_candidates
@@ -71,7 +72,9 @@ class FakeProvider:
     def __init__(self) -> None:
         self.calls = 0
 
-    async def embed(self, batch: EmbeddingBatch) -> EmbeddingResponse:
+    async def embed(
+        self, batch: EmbeddingBatch, *, lease: Lease | None = None
+    ) -> EmbeddingResponse:
         self.calls += 1
         return EmbeddingResponse(self.space, ((1.0,) + (0.0,) * 383,))
 
@@ -136,7 +139,9 @@ async def test_empty_ready_generation_does_not_call_provider() -> None:
 @pytest.mark.asyncio
 async def test_provider_failure_is_safe_service_error() -> None:
     class FailingProvider(FakeProvider):
-        async def embed(self, batch: EmbeddingBatch) -> EmbeddingResponse:
+        async def embed(
+            self, batch: EmbeddingBatch, *, lease: Lease | None = None
+        ) -> EmbeddingResponse:
             raise RuntimeError("secret provider detail")
 
     provider = FailingProvider()

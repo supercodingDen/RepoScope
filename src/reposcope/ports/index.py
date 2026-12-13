@@ -21,7 +21,11 @@ class IndexRepository(Protocol):
 
     async def cached_embeddings(
         self, space_version: str, input_hashes: tuple[str, ...]
-    ) -> dict[str, tuple[float, ...]]: ...
+    ) -> set[str]: ...
+
+    async def cache_batch(
+        self, lease: Lease, keys: tuple[str, ...], response: EmbeddingResponse
+    ) -> None: ...
 
     async def stage_file(
         self,
@@ -29,7 +33,7 @@ class IndexRepository(Protocol):
         file: ChunkedFile,
         content_sha256: str,
         byte_count: int,
-        response: EmbeddingResponse | None,
+        space_version: str,
         pipeline_version: str,
     ) -> None: ...
 

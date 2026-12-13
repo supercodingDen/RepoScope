@@ -16,6 +16,12 @@ HTTP_DURATION = Histogram(
     ("route", "method"),
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10),
 )
+RETRIEVAL_DURATION = Histogram(
+    "reposcope_retrieval_seconds",
+    "Retrieval database time by phase",
+    ("phase",),
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10),
+)
 ADMISSION_REJECTIONS = Counter(
     "reposcope_admission_rejections_total", "Rejected work admissions", ("reason",)
 )

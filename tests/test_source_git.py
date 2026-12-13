@@ -89,6 +89,9 @@ def test_actual_git_objects_never_run_attributes_hooks_or_secret_blobs(
             ".gitconfig": b"[alias]\n pwn = !echo hostile\n",
             ".gitattributes": b"*.py filter=hostile diff=hostile\n",
             ".gitmodules": b'[submodule "bad"]\n url = https://evil.invalid/a\n',
+            "backup.env": b"excluded operator config",
+            "settings.secret": b"excluded operator settings",
+            "api.token": b"excluded operator token",
             "id_rsa": b"synthetic forbidden key fixture",
             "pointer.txt": b"version https://git-lfs.github.com/spec/v1\noid sha256:fake\n",
             "binary.txt": b"binary\x00data",
@@ -142,10 +145,19 @@ def test_actual_git_objects_never_run_attributes_hooks_or_secret_blobs(
             "binary": 1,
             "lfs_pointer": 1,
             "metadata": 2,
-            "secret": 2,
+            "secret": 5,
             "symlink": 1,
         }
-        for name in (".env", "id_rsa", ".gitconfig", ".gitmodules", "escape"):
+        for name in (
+            ".env",
+            "id_rsa",
+            "backup.env",
+            "api.token",
+            "settings.secret",
+            ".gitconfig",
+            ".gitmodules",
+            "escape",
+        ):
             secret_oid = original(["hash-object", "--stdin"], data=fixtures[name]).decode().strip()
             assert secret_oid not in opened
         assert not marker.exists()

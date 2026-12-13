@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 
 from openai import AsyncOpenAI
 
 from reposcope.adapters.embedding_budget import PostgresEmbeddingBudget
+from reposcope.domain.delivery import Lease
 from reposcope.domain.indexing import (
     EmbeddingBatch,
     EmbeddingResponse,
@@ -37,7 +38,12 @@ class MockEmbeddingProvider:
     def __init__(self) -> None:
         self.slots = asyncio.Semaphore(2)
 
-    async def embed(self, batch: EmbeddingBatch) -> EmbeddingResponse:
+    async def preflight(self, batches: AsyncIterator[int]) -> None:
+        """Mock requests incur no costs and need no second parsing pass."""
+
+    async def embed(
+        self, batch: EmbeddingBatch, *, lease: Lease | None = None
+    ) -> EmbeddingResponse:
         """Return deterministic test vectors without provider calls."""
         async with self.slots:
             vectors = await asyncio.to_thread(_mock_vectors, batch.inputs)
@@ -56,9 +62,14 @@ class OpenAIEmbeddingProvider:
         self.budget = budget
         self.slots = asyncio.Semaphore(2)
 
-    async def embed(self, batch: EmbeddingBatch) -> EmbeddingResponse:
+    async def preflight(self, batches: AsyncIterator[int]) -> None:
+        await self.budget.preflight(batches)
+
+    async def embed(
+        self, batch: EmbeddingBatch, *, lease: Lease | None = None
+    ) -> EmbeddingResponse:
         async with self.slots:
-            reservation = await self.budget.reserve(sum(batch.token_counts))
+            reservation = await self.budget.reserve(sum(batch.token_counts), lease=lease)
             try:
                 async with AsyncOpenAI(api_key=self.api_key, max_retries=0, timeout=15.0) as client:
                     result = await client.embeddings.create(

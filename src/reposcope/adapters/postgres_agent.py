@@ -11,12 +11,14 @@ from typing import Literal, cast
 from pydantic import TypeAdapter
 
 from contracts.models import AgentRequested, SearchMatch, StartedData, ToolData
+from reposcope.adapters.embedding_budget import check_budget, run_cost
 from reposcope.adapters.postgres_delivery import PostgresDeliveryRepository
 from reposcope.adapters.postgres_run_events import append_run_event
 from reposcope.domain.delivery import Lease, LeaseLost
 from reposcope.domain.dependency import resolve_one_hop
 from reposcope.domain.errors import WorkError
 from reposcope.domain.retrieval import chunk_uuid
+from reposcope.domain.source import eligible_path
 from reposcope.domain.source_snapshot import SourceManifest, SourceSnapshot
 
 
@@ -40,8 +42,8 @@ class PostgresAgentRepository:
             await self.delivery.lock_lease(connection, lease)
             cursor = await connection.execute(
                 "SELECT r.question,m.manifest::text,m.storage_key,m.manifest_digest,"
-                "(SELECT count(*)::integer FROM reposcope.index_chunks c "
-                "WHERE c.generation_id=r.generation_id),"
+                "coalesce(g.chunk_count,(SELECT count(*)::integer FROM reposcope.index_chunks c "
+                "WHERE c.generation_id=r.generation_id)),"
                 "(SELECT coalesce(array_agg(DISTINCT f.language),ARRAY[]::text[]) "
                 "FROM reposcope.index_files f WHERE f.generation_id=r.generation_id) "
                 "FROM reposcope.agent_runs r "
@@ -124,6 +126,7 @@ class PostgresAgentRepository:
                     content=content,
                 )
                 for path, ordinal, start, end, content in chunk_rows
+                if len(content) <= 12000 and eligible_path(path)
             )
 
     async def record_started(self, lease: Lease, model: Literal["mock", "gpt-5.6-luna"]) -> None:
@@ -186,14 +189,7 @@ class PostgresAgentRepository:
             raise LeaseLost()
         async with self.delivery.transaction() as connection:
             await self.delivery.lock_lease(connection, lease)
-            cursor = await connection.execute(
-                "SELECT coalesce(sum(reserved_usd),0)::text FROM reposcope.model_attempts "
-                "WHERE run_id=%s",
-                (lease.event.payload.run_id,),
-            )
-            row = await cursor.fetchone()
-            assert row is not None
-            return Decimal(row[0])
+            return await run_cost(connection, lease.event.payload.run_id)
 
     async def reserve_model_attempt(
         self,
@@ -229,53 +225,8 @@ class PostgresAgentRepository:
             if row is None or int(row[0]) >= 6:
                 raise WorkError("BUDGET_EXCEEDED")
             attempt = int(row[0]) + 1
-            cursor = await connection.execute(
-                "SELECT coalesce(sum(reserved_usd),0)::text FROM reposcope.model_attempts "
-                "WHERE run_id=%s",
-                (lease.event.payload.run_id,),
-            )
-            spent_run_row = await cursor.fetchone()
-            assert spent_run_row is not None
-            spent_run = Decimal(spent_run_row[0])
-            cursor = await connection.execute(
-                "SELECT coalesce(sum(reserved_usd),0)::text FROM reposcope.model_attempts "
-                "WHERE budget_day=%s",
-                (today,),
-            )
-            spent_day_row = await cursor.fetchone()
-            assert spent_day_row is not None
-            spent_day = Decimal(spent_day_row[0])
-            cursor = await connection.execute(
-                "SELECT coalesce(sum(reserved_usd),0)::text FROM reposcope.model_attempts"
-            )
-            spent_project_row = await cursor.fetchone()
-            assert spent_project_row is not None
-            spent_project = Decimal(spent_project_row[0])
-            cursor = await connection.execute(
-                "SELECT coalesce(sum(reserved_usd),0)::text FROM "
-                "reposcope.embedding_reservations WHERE budget_day=%s",
-                (today,),
-            )
-            embeddings_day_row = await cursor.fetchone()
-            assert embeddings_day_row is not None
-            embeddings_day = Decimal(embeddings_day_row[0])
-            cursor = await connection.execute(
-                "SELECT coalesce(sum(reserved_usd),0)::text FROM reposcope.embedding_reservations"
-            )
-            embeddings_project_row = await cursor.fetchone()
-            assert embeddings_project_row is not None
-            embeddings_project = Decimal(embeddings_project_row[0])
-            cursor = await connection.execute(
-                "SELECT coalesce(sum(amount_usd),0)::text FROM reposcope.usage_reservations "
-                "WHERE state <> 'released'"
-            )
-            admission_row = await cursor.fetchone()
-            assert admission_row is not None
-            admission = Decimal(admission_row[0])
-            if (
-                spent_run + cost > Decimal("0.10")
-                or spent_day + embeddings_day + admission + cost > Decimal("1.00")
-                or spent_project + embeddings_project + admission + cost > Decimal("4.00")
+            if not await check_budget(
+                connection, today, cost, Decimal("1.00"), lease.event.payload.run_id
             ):
                 raise WorkError("BUDGET_EXCEEDED")
             await connection.execute(
