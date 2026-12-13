@@ -87,11 +87,11 @@ jobs:
             'test ! -e /etc/ssl/private/ssl-cert-snakeoil.key && test ! -e /etc/ssl/certs/ssl-cert-snakeoil.pem'
       - name: Scan runtime and infrastructure images
         run: |
-          ./trivy image --scanners vuln,secret --quiet --format json --output runtime-scan.json reposcope:security
-          python scripts/security_report.py runtime-scan.json --label runtime
-          ./trivy image --scanners vuln,secret --quiet --format json --output postgres-scan.json reposcope-postgres:security
-          python scripts/security_report.py postgres-scan.json --label postgres
-          ./trivy image --scanners vuln,secret --quiet --format json --output redis-scan.json reposcope-redis:security
-          python scripts/security_report.py redis-scan.json --label redis
-          ./trivy image --scanners vuln,secret --quiet --format json --output nats-scan.json reposcope-nats:security
-          python scripts/security_report.py nats-scan.json --label nats
+          failed=0
+          for label in runtime postgres redis nats; do
+            image="reposcope-$label:security"
+            if [ "$label" = runtime ]; then image="reposcope:security"; fi
+            ./trivy image --scanners vuln,secret --quiet --format json --output "$label-scan.json" "$image"
+            python scripts/security_report.py "$label-scan.json" --label "$label" --updates || failed=1
+          done
+          exit "$failed"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ class ScanSummary:
     secrets: int
     high_or_critical: int
     fixable_high_or_critical: int
+    updates: tuple[str, ...] = ()
 
     @property
     def passes_gate(self) -> bool:
@@ -32,13 +34,14 @@ def _finding_list(result: dict[str, object], name: str) -> list[object]:
     return value
 
 
-def summarize(report: object) -> ScanSummary:
+def summarize(report: object, *, include_updates: bool = False) -> ScanSummary:
     """Count findings without retaining or exposing matched secret text."""
     if not isinstance(report, dict) or not isinstance(report.get("SchemaVersion"), int):
         raise ValueError("Invalid scanner report")
     results = report.get("Results")
     if not isinstance(results, list):
         raise ValueError("Invalid scanner report")
+    updates: set[str] = set()
     secrets = 0
     high_or_critical = 0
     fixable_high_or_critical = 0
@@ -64,19 +67,28 @@ def summarize(report: object) -> ScanSummary:
                 high_or_critical += 1
                 if fixed_version:
                     fixable_high_or_critical += 1
-    return ScanSummary(secrets, high_or_critical, fixable_high_or_critical)
+                    package = finding.get("PkgName")
+                    if (
+                        include_updates
+                        and isinstance(package, str)
+                        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_/-]{0,127}", package)
+                        and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_~:-]{0,79}", fixed_version)
+                    ):
+                        updates.add(f"{package}={fixed_version}")
+    return ScanSummary(secrets, high_or_critical, fixable_high_or_critical, tuple(sorted(updates)))
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    """Fail closed for source and image scans with a compact count-only result."""
+    """Fail closed for source and image scans with a compact result."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--label", required=True)
+    parser.add_argument("--updates", action="store_true", help="Show package upgrade targets")
     args = parser.parse_args(arguments)
     try:
         with args.report.open(encoding="utf-8") as stream:
             report: object = json.load(stream)
-        summary = summarize(report)
+        summary = summarize(report, include_updates=args.updates)
     except (OSError, ValueError, json.JSONDecodeError):
         print(f"{args.label}: scanner report missing or invalid")
         return 1
@@ -85,6 +97,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
         f"high/critical={summary.high_or_critical}, "
         f"fixable high/critical={summary.fixable_high_or_critical}"
     )
+    for update in summary.updates:
+        print(f"{args.label} update {update}")
     return 0 if summary.passes_gate else 1
 
 
